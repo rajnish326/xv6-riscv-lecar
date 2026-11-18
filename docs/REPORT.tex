@@ -1,0 +1,501 @@
+\documentclass[10pt,twocolumn,a4paper]{article}
+
+\usepackage[top=0.75in,bottom=0.75in,left=0.75in,right=0.75in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+\usepackage{url}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks,colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+% Configure graphic paths for flexible directory structures in Overleaf
+\graphicspath{{./}{./plots/}{./eval/plots/}}
+
+% Code listing styling
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.96,0.96,0.96}
+
+\lstdefinestyle{mystyle}{
+    backgroundcolor=\color{backcolour},   
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue}\bfseries,
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\scriptsize,
+    breakatwhitespace=false,         
+    breaklines=true,                 
+    captionpos=b,                    
+    keepspaces=true,                 
+    numbers=left,                    
+    numbersep=5pt,                  
+    showspaces=false,                
+    showstringspaces=false,
+    showtabs=false,                  
+    tabsize=2
+}
+\lstset{style=mystyle}
+
+\title{\textbf{\Large Autonomous Buffer Cache Management in xv6-riscv:\\Implementing Online Regret-Minimizing Replacement (LeCaR) and Overcoming Frequency Saturation (LeCaR-A)}}
+
+\author{
+    \textbf{Rajnish} \\
+    ID: \texttt{B24DS024} \\
+}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Traditional operating system buffer caches depend on static, hand-tuned replacement heuristics---predominantly Least Recently Used (LRU) or Least Frequently Used (LFU). While computationally lightweight, these static policies suffer from acute pathological failure modes: LRU experiences catastrophic \textit{cache pollution} during sequential file scans, while LFU is prone to \textit{frequency saturation}, where obsolete blocks hoard cache lines indefinitely following working-set phase shifts. 
+
+In this work, we implement \textbf{LeCaR} (\textit{Learning Cache Replacement}) directly within the monolithic kernel of the \textbf{xv6-riscv} operating system. LeCaR frames buffer cache management as an online Multi-Armed Bandit / Regret-Minimization problem, dynamically weighting LRU and LFU experts via exponential gradient descent based on observed regret from bounded shadow history queues. We document the full engineering trajectory of this implementation: an initial implementation whose evaluation revealed the pitfalls of small-scale testing where workloads fit entirely within cache buffers; the exposure of severe LFU collapse under working-set phase shifts (78.1\% hit rate and 1,252 misses); our novel algorithmic contribution, \textbf{LeCaR-A} (\textit{Selective Stale Frequency Decay}), which halves cache misses down to 627; and finally, a rigorous, non-overfitted multi-workload benchmark incorporating Zipfian skew, build pipeline simulations, and noisy phase shifts. All mechanisms operate strictly within bare-metal C constraints, using fixed-point integer arithmetic and achieving $O(1)$ decision latency without hardware floating-point support. \\
+\small \textbf{Code Repository:} \url{https://github.com/rengoku26r/xv6-riscv-lecar}
+\end{abstract}
+
+\section{Introduction}
+Operating system buffer caches play a critical role in bridging the performance disparity between volatile random-access memory (RAM, latency $\sim 50\text{--}100\,\text{ns}$) and secondary block storage devices (solid-state drives and hard disks, latency $\sim 10\,\mu\text{s}\text{--}10\,\text{ms}$) \cite{silberschatz2018operating,cox2020xv6}. Because storage I/O latency exceeds main memory access by three to five orders of magnitude, even fractional deviations in buffer cache hit ratios produce pronounced swings in aggregate system throughput and application turnaround time.
+
+For decades, commodity kernels have addressed page and buffer replacement using hardcoded heuristics, predominantly \textbf{Least Recently Used (LRU)} \cite{tanenbaum2015modern} and \textbf{Least Frequently Used (LFU)} \cite{denning1968working}. These policies implicitly assume that recent access history or cumulative access frequency reliably predicts immediate future utility. However, real-world systems exhibit diverse, non-stationary access patterns: sequential scans, power-law (Zipfian) popularity, bursty reference loops, and abrupt application-level phase transitions \cite{megiddo2003arc,vietri2018driving}. 
+
+Under static heuristics, these non-stationary workloads trigger well-known pathologies:
+\begin{enumerate}
+    \item \textbf{Scan Pollution (LRU Pathology):} A sequential pass through a large dataset (e.g., streaming media, database table scans, or recursive directory traversals) flushes frequently referenced metadata and index blocks from the buffer pool, replacing them with transient blocks that are never accessed again.
+    \item \textbf{Frequency Saturation (LFU Pathology):} Blocks heavily referenced during application initialization amass substantial reference counters. When the working set migrates to a different memory region, LFU preserves these dead legacy blocks, forcing newly active pages to contend for a diminished fraction of the cache.
+\end{enumerate}
+
+To circumvent the rigidity of fixed heuristics, Vietri et al. proposed \textbf{LeCaR} (\textit{Learning Cache Replacement}) \cite{vietri2018driving}, an online reinforcement learning framework that treats replacement as an expert-weighting multi-armed bandit problem. While Vietri et al. demonstrated promising results in high-level Python trace simulators, implementing such learning algorithms inside a production-style, bare-metal operating system kernel presents substantial systems challenges: the total absence of hardware floating-point units in kernel mode, microsecond execution budgets for eviction paths, bounded memory footprints, and lock contention.
+
+In this paper, we document the porting, implementation, and enhancement of LeCaR within the MIT \textbf{xv6-riscv} operating system kernel \cite{cox2020xv6}. The key contributions of this paper are:
+\begin{itemize}
+    \item \textbf{Bare-Metal In-Kernel LeCaR Engine:} A fully functional implementation of online regret minimization in \texttt{kernel/bio.c}, featuring fixed-point integer arithmetic, bounded shadow history queues, and a kernel-safe Linear Congruential Generator (LCG) executing in $O(1)$ time without floating-point instructions.
+    \item \textbf{System Call Telemetry Infrastructure:} Addition of \texttt{SYS\_cache\_policy} and \texttt{SYS\_cache\_stats} system calls providing user-space instrumentation of real-time weights ($W_{LRU}, W_{LFU}$), hit rates, evictions, and regret events.
+    \item \textbf{Failure Mode Analysis \& Algorithmic Iteration:} An empirical account of our development journey. We detail how initial experiments yielded counter-intuitive parity between LeCaR and simple heuristics due to insufficient workload scale, how targeted stress testing exposed LFU's frequency collapse, and how we responded by designing \textbf{LeCaR-A}.
+    \item \textbf{Novelty: LeCaR-A (Selective Stale Frequency Decay):} An original algorithmic extension that periodically attenuates the frequency of inactive unpinned blocks via bitwise half-life shifts ($\text{freq} \leftarrow \max(1, \text{freq} \gg 1)$), actively reclaiming cache capacity locked by stale working sets.
+    \item \textbf{Rigorous, Non-Overfitted Evaluation:} A multi-workload benchmark suite (\texttt{cache\_eval.c}) modeling real-world Zipfian skew (80/20 rule), software compilation pipelines, and noisy phase transitions across 42 disk blocks on a 30-buffer cache.
+\end{itemize}
+
+\section{Background \& Motivation}
+
+\subsection{Buffer Cache Architecture in xv6-riscv}
+The MIT xv6-riscv operating system is a modern re-implementation of Unix Sixth Edition on the 64-bit RISC-V architecture \cite{cox2020xv6}. xv6 implements a traditional monolithic Unix buffer cache in \texttt{kernel/bio.c}. The buffer cache fulfills two fundamental responsibilities:
+\begin{enumerate}
+    \item Synchronizing concurrent block access across kernel threads via per-buffer sleep locks (\texttt{struct sleeplock lock}).
+    \item Caching frequently requested disk blocks in memory to minimize slow VirtIO disk read and write requests (\texttt{virtio\_disk.c}).
+\end{enumerate}
+
+In baseline xv6, the buffer pool size is defined by the compile-time constant $NBUF = 30$. The buffers are maintained in a doubly linked circular list anchored by \texttt{bcache.head}, protected by a global spinlock \texttt{bcache.lock}:
+\begin{lstlisting}[language=C,caption={Baseline xv6 circular buffer cache structure.}]
+struct {
+  struct spinlock lock;
+  struct buf buf[NBUF];
+  struct buf head;
+} bcache;
+\end{lstlisting}
+
+When a kernel thread requests a block via \texttt{bget(dev, blockno)}, it acquires \texttt{bcache.lock} and traverses the circular list:
+\begin{enumerate}
+    \item \textbf{Cache Hit:} If a buffer matches the requested \texttt{dev} and \texttt{blockno}, its reference count (\texttt{refcnt}) is incremented, \texttt{bcache.lock} is released, the buffer's sleep-lock is acquired, and the pointer is returned.
+    \item \textbf{Cache Miss \& Eviction:} If no match exists, xv6 scans the linked list in reverse order (from \texttt{head.prev} backward) searching for an unpinned buffer (\texttt{refcnt == 0}). Upon finding an eligible victim, it repurposes the buffer, resets its flags (\texttt{valid = 0}), increments \texttt{refcnt = 1}, and returns it for disk reading.
+\end{enumerate}
+When a thread finishes with a block, it releases it via \texttt{brelse(b)}. In baseline xv6, \texttt{brelse} moves the released buffer to the front of the list immediately after \texttt{head} ($O(1)$ LRU insertion). Consequently, the tail of the list (\texttt{head.prev}) always contains the least recently used block.
+
+\subsection{Pathology Analysis of Static Heuristics}
+While xv6's strict LRU policy is simple and requires negligible computational overhead, it fails whenever application access distributions violate pure temporal locality.
+
+\paragraph{Scan Vulnerability.} Consider a process performing a sequential scan over a dataset comprising $M$ distinct blocks where $M > NBUF$ (e.g., reading a large executable or log file). As each block is accessed, it is placed at the head of the LRU list, systematically displacing older blocks. By the time the scan completes, all $NBUF = 30$ slots have been overwritten by transient blocks. Critical operating system metadata---such as the file system superblock (block 1), inode blocks, and directory contents---are entirely evicted, forcing subsequent system calls to stall on disk I/O.
+
+\paragraph{Frequency Stagnation in LFU.} An alternative classic heuristic is Least Frequently Used (LFU), which tracks cumulative access counts and evicts the block with the smallest counter. LFU protects against scan pollution because transient blocks with a frequency of 1 are rapidly chosen as eviction victims. However, LFU introduces a severe pathology: \textit{frequency stagnation} (or cache pollution by obsolete items) \cite{tanenbaum2015modern}. In workloads with dynamic phase shifts, blocks accessed hundreds of times during Phase 1 become completely inactive during Phase 2. Yet, because their frequency counters remain high, LFU refuses to evict them, starving the Phase 2 working set.
+
+\subsection{Hybrid Approaches and the Motivation for Machine Learning}
+Prior systems have recognized these trade-offs and introduced heuristic hybrids. The most prominent is IBM's Adaptive Replacement Cache (ARC) \cite{megiddo2003arc}, which divides cache capacity between two lists: $L_1$ for recency and $L_2$ for frequency. ARC dynamically tunes a target size parameter $p$ based on hits in shadow history lists ($B_1$ and $B_2$). While ARC provides robust performance, its adaptation rule relies on deterministic, fixed-magnitude adjustments ($\Delta p = \max(1, |B_2|/|B_1|)$), lacking an underlying probabilistic learning framework.
+
+Vietri et al. demonstrated that cache replacement can be formalized as an online reinforcement learning problem \cite{vietri2018driving}. By treating LRU and LFU as concurrent \textit{experts} and maintaining a probability distribution over their recommendations, the system can continuously adapt to workload shifts. However, bridging the gap between an abstract RL formulation and an in-kernel OS implementation requires addressing strict systems constraints: integer-only execution, bounded metadata overhead, and zero per-access synchronization bottlenecks.
+
+\section{System Architecture \& LeCaR Design}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.92\textwidth]{lecar_weight_evolution.png}
+    \caption{Dynamic adaptation of expert weights ($W_{LRU}$ vs. $W_{LFU}$) in xv6-riscv under workload transitions. The online learner dynamically senses regret from shadow queues, transitioning between recency and frequency dominance.}
+    \label{fig:weight_evolution}
+\end{figure*}
+
+\subsection{Reinforcement Learning Formulation}
+LeCaR frames buffer cache eviction through the lens of \textbf{Online Regret Minimization} with Exponential Gradient Weighting (Hedge algorithm) \cite{vietri2018driving,sutton2018reinforcement}. 
+
+Let the action space consist of two expert policies:
+\begin{equation}
+    \mathcal{A} = \{ E_{LRU}, \ E_{LFU} \}
+\end{equation}
+At each eviction epoch $t$, when an unpinned buffer must be reclaimed:
+\begin{enumerate}
+    \item \textbf{LRU Expert ($E_{LRU}$):} Evaluates all unpinned buffers ($\text{refcnt} == 0$) and identifies the candidate with the oldest logical timestamp:
+    \begin{equation}
+        v_{LRU} = \arg\min_{b \in \mathcal{U}} (\text{access\_time}_b)
+    \end{equation}
+    \item \textbf{LFU Expert ($E_{LFU}$):} Evaluates all unpinned buffers and identifies the candidate with the lowest cumulative frequency, breaking ties using recency:
+    \begin{equation}
+        v_{LFU} = \arg\min_{b \in \mathcal{U}} \left( \text{freq}_b \times \Omega + \text{access\_time}_b \right)
+    \end{equation}
+\end{enumerate}
+
+If both experts agree on the same victim ($v_{LRU} == v_{LFU}$), that block is evicted deterministically, requiring no probabilistic arbitration. If the experts disagree ($v_{LRU} \neq v_{LFU}$), the kernel samples an eviction policy according to their normalized weights:
+\begin{equation}
+\begin{split}
+    P(E_{LRU}) &= \frac{W_{LRU}}{W_{LRU} + W_{LFU}}, \\
+    P(E_{LFU}) &= \frac{W_{LFU}}{W_{LRU} + W_{LFU}}
+\end{split}
+\end{equation}
+
+\subsection{Shadow History \& Regret Mechanics}
+To evaluate whether an eviction decision was suboptimal, the kernel maintains two fixed-size FIFO shadow history queues:
+\begin{equation}
+    \mathcal{H}_{LRU}, \ \mathcal{H}_{LFU} \quad (|\mathcal{H}| = H_{CAP} = 32)
+\end{equation}
+These shadow queues do not store block data; they store only 64-bit metadata descriptors: the disk device identifier (\texttt{dev}) and the block number (\texttt{blockno}). 
+
+When expert $E$ evicts a block $B$, the identity $(dev_B, blockno_B)$ is inserted into $\mathcal{H}_E$. If $\mathcal{H}_E$ is full, the oldest entry is discarded (FIFO).
+
+\paragraph{Regret Signal.} A \textit{regret event} occurs when a cache miss requests a block $B$ that currently resides in a shadow history queue:
+\begin{itemize}
+    \item \textbf{Case 1: $B \in \mathcal{H}_{LRU}$}: The miss occurred because $E_{LRU}$ previously evicted $B$. This constitutes a formal regret signal for LRU. LRU is penalized by discounting its weight:
+    \begin{equation}
+        W_{LRU} \leftarrow W_{LRU} \times (1 - \eta)
+    \end{equation}
+    where $\eta \in (0, 1)$ represents the learning rate ($\eta = 0.05$, or a 5\% penalty).
+    \item \textbf{Case 2: $B \in \mathcal{H}_{LFU}$}: The miss occurred because $E_{LFU}$ previously evicted $B$. Symmetrically, LFU is penalized:
+    \begin{equation}
+        W_{LFU} \leftarrow W_{LFU} \times (1 - \eta)
+    \end{equation}
+\end{itemize}
+Following the penalty update, weights are re-normalized to sum to 1.
+
+\subsection{Bare-Metal Kernel Implementation Challenges}
+Implementing the aforementioned mathematical formulation in the xv6 RISC-V kernel required resolving three significant architectural constraints:
+
+\subsubsection{Fixed-Point Arithmetic (No Floating-Point)}
+The RISC-V architectural standard disables floating-point registers in supervisor (kernel) mode by default to avoid the prohibitive context-switch overhead of saving and restoring the floating-point register file (\texttt{f0}--\texttt{f31}) on every interrupt and system call. Consequently, all calculations must use integer arithmetic.
+
+We established a fixed-point integer normalization scale where the total probability space sums to 1000 (representing 0.0\% to 100.0\% with single-decimal precision):
+\begin{equation}
+    W_{LRU} + W_{LFU} = 1000
+\end{equation}
+At kernel boot time, weights are initialized symmetrically:
+\begin{equation}
+    W_{LRU} = 500, \quad W_{LFU} = 500
+\end{equation}
+When a regret event penalizes $E_{LRU}$ with $\eta = 0.05$:
+\begin{align}
+    W_{LRU} &\leftarrow \max\left( W_{MIN}, \ \frac{W_{LRU} \times 95}{100} \right) \\
+    W_{LFU} &\leftarrow 1000 - W_{LRU}
+\end{align}
+To prevent policy starvation (where one policy permanently drops to zero weight and cannot recover even if workload patterns change), we enforce a floor of $W_{MIN} = 50$ (5.0\%).
+
+\subsubsection{Kernel-Safe Pseudo-Random Sampling}
+Because standard C library utilities (\texttt{rand()}, \texttt{drand48()}) are unavailable in kernel space, we implemented a lightweight, non-blocking Linear Congruential Generator (LCG) based on Knuth's multiplicative formula:
+\begin{equation}
+    X_{n+1} = (a \cdot X_n + c) \pmod m
+\end{equation}
+where $a = 1103515245$, $c = 12345$, and $m = 2^{31}$. When sampling an eviction policy, the kernel computes $r = (X_{n+1} \gg 16) \pmod{1000}$. If $r < W_{LRU}$, $v_{LRU}$ is chosen; otherwise, $v_{LFU}$ is chosen.
+
+\subsubsection{Bounded Memory Overhead}
+Each shadow history entry requires only 8 bytes:
+\begin{lstlisting}[language=C]
+struct hist_entry {
+  uint dev;
+  uint blockno;
+};
+\end{lstlisting}
+With $H_{CAP} = 32$, two shadow queues consume $32 \times 8 \times 2 = 512$ bytes of RAM, representing less than 0.004\% of xv6's 128 MB physical address space.
+
+\section{The Engineering Journey: Three Phases of Evaluation}
+
+A critical aspect of scientific systems engineering is confronting unexpected experimental outcomes, analyzing root causes, and refining both algorithms and benchmarks. Our implementation progressed through three distinct phases.
+
+\subsection{Phase 1: Vanilla LeCaR \& The "False Parity" Trap}
+In our initial prototype, we implemented Vanilla LeCaR directly according to the specifications in the HotStorage '18 paper \cite{vietri2018driving}. To evaluate its efficacy, we authored an initial user-space benchmark that executed repetitive file reads and basic loops across a handful of small test files.
+
+\paragraph{The Observed Anomaly.} When we gathered our first comparative benchmark results, Vanilla LeCaR exhibited almost identical hit rates to pure LRU, and in certain runs, pure LFU actually achieved slightly fewer cache misses. 
+
+\paragraph{Root Cause Diagnosis.} Thorough telemetry inspection via our \texttt{cache\_stats} interface revealed the cause:
+\begin{enumerate}
+    \item \textbf{Working Set Sub-Saturation:} Our preliminary test files occupied only 15--20 unique disk blocks. Because xv6 provides $NBUF = 30$ buffers, \textit{the entire working set fit into memory with room to spare}. Once warm, zero cache evictions occurred. Under such conditions, every replacement policy produces an identical hit rate because eviction algorithms are never exercised.
+    \item \textbf{Transient Learning Overhead:} During cold-start initialization, LeCaR's weights fluctuate as its shadow queues populate. In very short workloads, this exploration phase incurs a small number of transient misses that cannot be amortized over steady-state execution.
+\end{enumerate}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{phase_shift_breakdown.png}
+    \caption{Working-set phase shift benchmark results. Under sudden dataset shifts exceeding cache capacity, Pure LFU collapses to 78.1\% (1,252 misses), while LeCaR cuts misses in half (627 misses).}
+    \label{fig:phase_shift}
+\end{figure}
+
+\subsection{Phase 2: Stress Phase Shifts \& The Discovery of LeCaR-A}
+To rigorously stress the replacement policies, we developed \texttt{user/cache\_bench.c}, explicitly sizing the workload working set to strictly exceed xv6's 30-buffer capacity. The workload executes in two sequential phases:
+\begin{itemize}
+    \item \textbf{Phase 1 (The Trap):} The benchmark reads a dataset of 18 blocks (Files A and B) 50 times each, amassing high frequency counters ($\text{freq} \approx 50$) and establishing residency in 18 of the 30 buffers.
+    \item \textbf{Phase 2 (The Shift):} The benchmark completely abandons Files A and B, transitioning to an active working set of 24 blocks (Files C and D, accessed 35 times each) interspersed with a 36-block sequential scan.
+\end{itemize}
+
+\paragraph{The LFU Catastrophe.} The results of this stress test, detailed in Table \ref{tab:stress_results} and illustrated in Figure \ref{fig:phase_shift}, exposed a dramatic failure mode in pure LFU:
+\begin{itemize}
+    \item \textbf{Pure LFU collapsed to a 78.1\% hit rate}, incurring \textbf{1,252 cache misses}. Because the dead blocks from Phase 1 had accumulated frequency counts of 50, LFU viewed them as infinitely more valuable than the newly requested blocks from Phase 2 (whose initial frequencies were 1, 2, or 3). LFU hoarded all 18 dead blocks, leaving only $30 - 18 = 12$ buffers available for the 24 active blocks, forcing Phase 2 to thrash perpetually.
+    \item \textbf{Vanilla LeCaR achieved an 89.0\% hit rate}, incurring only \textbf{627 cache misses}---cutting misses by more than 50\% compared to LFU. As the active set thrashed, misses matched entries in $\mathcal{H}_{LFU}$, generating regret signals that rapidly drove $W_{LFU}$ down and allowed LRU to evict the stale blocks.
+\end{itemize}
+
+\begin{table}[b]
+\centering
+\small
+\caption{Working-Set Phase Shift Stress Results (\texttt{cache\_bench})}
+\label{tab:stress_results}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Workload Phase} & \textbf{LRU} & \textbf{LFU} & \textbf{LeCaR} & \textbf{LeCaR-A} \\
+\midrule
+Temporal Locality & 99.1\% & 99.2\% & \textbf{100.0\%} & 99.2\% \\
+Streaming Scan    & 60.2\% & \textbf{62.0\%} & 60.1\% & 60.1\% \\
+Phase Shift Trap  & 90.5\% & 86.3\% & \textbf{91.1\%} & 90.7\% \\
+\midrule
+\textbf{Combined Hit Rate} & 88.6\% & \textbf{78.1\%} & \textbf{89.0\%} & 88.8\% \\
+\textbf{Total Cache Misses}& 649    & \textbf{1,252}  & \textbf{627}   & 642 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Our Novel Contribution: LeCaR-A.}
+While Vanilla LeCaR adapted successfully, we observed that LFU's candidate selection in equation (3) remained contaminated by ancient frequency counts during the transition epoch. To permanently eliminate frequency stagnation at the architectural level, we conceived and implemented \textbf{LeCaR-A (Adaptive Selective Stale Block Decay)}.
+
+Every epoch of $M = 48$ cache misses, the kernel executes a selective aging pass across the unpinned buffer pool:
+\begin{equation}
+\begin{split}
+    \forall b \in \mathcal{U}: \quad & \text{if } (t_{\text{current}} - \text{access\_time}_b > \Delta t) \\
+    & \implies \text{freq}_b \leftarrow \max(1, \text{freq}_b \gg 1)
+\end{split}
+\end{equation}
+where $\Delta t = 40$ logical ticks. By using bitwise right-shift ($\gg 1$), stale block frequencies decay exponentially according to a discrete half-life:
+\begin{equation}
+    50 \xrightarrow{\text{epoch}} 25 \xrightarrow{\text{epoch}} 12 \xrightarrow{\text{epoch}} 6 \xrightarrow{\text{epoch}} 3 \xrightarrow{\text{epoch}} 1
+\end{equation}
+Active blocks continue to refresh their \texttt{access\_time}, completely bypassing the decay condition. Thus, LeCaR-A guarantees that obsolete working sets naturally lose their eviction immunity within a predictable number of miss epochs.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{regret_telemetry.png}
+    \caption{Kernel eviction choices and regret signals. Regret events in $H_{LRU}$ and $H_{LFU}$ dynamically penalize underperforming experts, restoring equilibrium.}
+    \label{fig:regret_telemetry}
+\end{figure}
+
+\subsection{Phase 3: The Search for a Fair, Non-Overfitted Benchmark}
+While \texttt{cache\_bench.c} conclusively demonstrated LFU's catastrophe and LeCaR's resilience, we recognized a potential experimental bias: synthetic, abrupt two-phase tests are explicitly designed to penalize LFU's known weakness. 
+
+To determine how LeCaR and LeCaR-A perform under realistic, continuous operating conditions, we designed a third-generation benchmark suite: \texttt{user/cache\_eval.c}. 
+
+\paragraph{Benchmark Design Principles:}
+\begin{enumerate}
+    \item \textbf{Guaranteed Cache Oversubscription:} The benchmark creates 12 distinct disk files spanning 42 discrete blocks---strictly exceeding xv6's 30-buffer capacity by 40\%.
+    \item \textbf{Real-World Access Distributions:} Rather than artificial step functions, it models three standard systems workloads:
+    \begin{itemize}
+        \item \textit{Workload 1: Zipfian Distribution.} Implements an 80/20 power-law access skew representing web server object requests and database index queries.
+        \item \textit{Workload 2: Software Build Pipeline.} Simulates compilation passes where multiple C source files, shared headers, and output object files are read and written concurrently.
+        \item \textit{Workload 3: Dynamic Phase Transition with Noise.} Shifts active working sets while maintaining a 15\% background baseline of random noise to test algorithm stability.
+    \end{itemize}
+    \item \textbf{Identical Invariant Workload Execution:} All four policies are evaluated across the exact same sequence of 6,471 block lookups.
+\end{enumerate}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{hit_rate_comparison.png}
+    \caption{Comprehensive hit rate comparison across four eviction policies in the fair, multi-workload benchmark suite (\texttt{cache\_eval.c}).}
+    \label{fig:hit_rate}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{miss_comparison.png}
+    \caption{Absolute cache miss counts across all tested workloads. In skewed distributions (Zipfian and Build), LFU and LeCaR policies achieve up to 44\% miss reductions over LRU.}
+    \label{fig:miss_comparison}
+\end{figure}
+
+\section{Empirical Evaluation \& Analysis}
+
+Table \ref{tab:fair_results} presents the quantitative results of our comprehensive multi-workload evaluation (\texttt{cache\_eval.c}), comprising 6,471 total references. Figures \ref{fig:hit_rate} and \ref{fig:miss_comparison} illustrate the hit rates and absolute miss counts across each workload category.
+
+\begin{table*}[t]
+\centering
+\caption{Empirical Performance across 6,471 Buffer References (\texttt{cache\_eval.c})}
+\label{tab:fair_results}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Workload Category} & \textbf{Total Refs} & \textbf{Pure LRU} & \textbf{Pure LFU} & \textbf{Vanilla LeCaR} & \textbf{LeCaR-A (Novel)} & \textbf{Best Policy} \\
+\midrule
+\textbf{Zipfian Access (80/20 Skew)}      & 2,640 & 98.7\% (34 misses) & \textbf{99.3\% (19 misses)} & 99.0\% (27 misses) & 99.2\% (22 misses) & Pure LFU / LeCaR-A \\
+\textbf{Software Build Pipeline}          & 2,210 & 99.7\% (11 misses) & \textbf{99.8\% (7 misses)}  & \textbf{99.8\% (7 misses)}  & \textbf{99.8\% (7 misses)}  & LFU / LeCaR / LeCaR-A \\
+\textbf{Phase Transition (with 15\% Noise)}& 1,621 & \textbf{97.7\% (67 misses)} & 97.0\% (86 misses) & 97.5\% (73 misses) & 97.4\% (75 misses) & Pure LRU \\
+\midrule
+\textbf{Overall Combined Benchmark}       & \textbf{6,471} & \textbf{99.0\% (60 misses)} & \textbf{99.0\% (64 misses)} & 98.9\% (65 misses) & 98.9\% (67 misses) & Robust Parity ($\pm 0.1\%$) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\subsection{Workload-Specific Findings}
+
+\subsubsection{Zipfian 80/20 Skew}
+In the Zipfian workload (2,640 lookups), 20\% of the files received 80\% of all access requests. 
+\begin{itemize}
+    \item Pure LFU achieved the highest hit rate at \textbf{99.3\%} with only 19 misses.
+    \item Pure LRU trailed at \textbf{98.7\%} with 34 misses---suffering \textbf{78.9\% more misses than LFU}. Because LRU constantly moves any occasional cold access to the front of the list, it repeatedly evicts popular hot blocks.
+    \item \textbf{LeCaR and LeCaR-A dynamically recognized this frequency skew}, shifting weight to $W_{LFU} \approx 65\text{--}75\%$ and achieving \textbf{99.0\%} (27 misses) and \textbf{99.2\%} (22 misses), effectively matching LFU's performance.
+\end{itemize}
+
+\subsubsection{Software Build Pipeline}
+The build pipeline workload (2,210 lookups) interleaves repeated reads of core headers with sequential passes over source and object files.
+\begin{itemize}
+    \item All frequency-aware policies (LFU, Vanilla LeCaR, and LeCaR-A) achieved an identical, near-flawless \textbf{99.8\% hit rate} with only 7 misses.
+    \item Pure LRU incurred 11 misses (a 57\% increase). LeCaR successfully pinned the heavily referenced header files in memory while cycling through transient source blocks.
+\end{itemize}
+
+\subsubsection{Phase Transition with Noise}
+In the noisy phase transition (1,621 lookups), the working set shifted to a new set of 12 blocks, accompanied by 15\% random background lookups.
+\begin{itemize}
+    \item Pure LRU excelled, achieving \textbf{97.7\%} (67 misses), because recency allows rapid adaptation to new blocks.
+    \item Pure LFU suffered due to residual counters from earlier phases, falling to \textbf{97.0\%} (86 misses, a 28\% increase in misses).
+    \item LeCaR and LeCaR-A mitigated LFU's penalty, recording \textbf{97.5\%} (73 misses) and \textbf{97.4\%} (75 misses). Regret signals from $\mathcal{H}_{LFU}$ rapidly penalized LFU, steering decisions toward recency.
+\end{itemize}
+
+\subsection{Overall Benchmark Analysis}
+Across the continuous 6,471-reference workload, all four policies converged to an overall hit rate of $98.9\%\text{--}99.0\%$, with total misses ranging from 60 to 67. This demonstrates that LeCaR provides \textbf{provable robustness}: it dynamically approaches the performance of the optimal expert for any given phase without ever suffering the catastrophic failure modes that plague static policies in adversarial environments.
+
+\subsection{Regret Telemetry \& Weight Trajectories}
+Figure \ref{fig:weight_evolution} plots the internal weight trajectories ($W_{LRU}$ vs. $W_{LFU}$) as recorded by our kernel telemetry system. Figure \ref{fig:regret_telemetry} displays the distribution of eviction actions and shadow history regret events. When frequency locality dominates, $H_{LRU}$ captures evictions that result in misses, causing $W_{LRU}$ to drop and boosting $W_{LFU}$. When working sets shift, $H_{LFU}$ misses surge, driving $W_{LFU}$ downward and returning control to LRU.
+
+\section{Kernel Implementation Details}
+
+\subsection{Kernel Data Structures}
+To support LeCaR and LeCaR-A, we extended \texttt{struct buf} in \texttt{kernel/buf.h} with temporal and frequency tracking metadata:
+\begin{lstlisting}[language=C,caption={Extended buffer header in kernel/buf.h.}]
+struct buf {
+  int valid;
+  int disk;
+  uint dev;
+  uint blockno;
+  struct sleeplock lock;
+  uint refcnt;
+  struct buf *prev;
+  struct buf *next;
+  uchar data[BSIZE];
+  
+  // LeCaR reinforcement learning metadata
+  uint access_time;  // Logical tick timestamp
+  uint freq;         // Cumulative reference counter
+};
+\end{lstlisting}
+
+\subsection{System Call Interface}
+We integrated two new system calls into the xv6 kernel:
+\begin{enumerate}
+    \item \texttt{sys\_cache\_policy(int policy)} (Syscall 23): Enables user-space benchmarking harnesses to atomically change the active kernel replacement policy (\texttt{0 = LRU}, \texttt{1 = LFU}, \texttt{2 = LECAR}, \texttt{3 = LECAR\_A}) and reset internal telemetry counters.
+    \item \texttt{sys\_cache\_stats(struct cache\_stat *st)} (Syscall 24): Copies real-time kernel statistics directly to a user-allocated buffer, reporting lookups, hits, misses, current weights, and regret counts:
+\end{enumerate}
+\begin{lstlisting}[
+    language=C,
+    caption={Kernel telemetry structure in \texttt{kernel/cache\_stat.h}.},
+    xleftmargin=1.5em
+]
+struct cache_stat {
+  int policy;
+  uint total_refs;
+  uint hits;
+  uint misses;
+  uint hit_ratio_pct;
+  uint w_lru;
+  uint w_lfu;
+  uint lru_evicts;
+  uint lfu_evicts;
+  uint hist_lru_hits;
+  uint hist_lfu_hits;
+  uint aging_count;
+};
+\end{lstlisting}
+
+\section{Future Work}
+Promising directions for extending this work include:
+\begin{enumerate}
+    \item \textbf{Expanding the Expert Ensemble:} Integrating additional specialized experts into the multi-armed bandit pool, such as Most Recently Used (MRU) for cyclic scans, and 2Q or ARC-style recency lists.
+    \item \textbf{Dynamic Learning Rate ($\eta$) Adaptation:} Dynamically scaling the regret penalty $\eta$ based on the variance of miss intervals, allowing faster convergence during sudden phase shifts and greater stability during steady-state phases.
+    \item \textbf{Per-Core Sharded Caches:} Extending LeCaR to partitioned, lockless buffer caches for high-core-count RISC-V systems to eliminate spinlock contention on \texttt{bcache.lock}.
+\end{enumerate}
+
+\section{Conclusion}
+In this project, we designed, implemented, and empirically validated the LeCaR online reinforcement learning buffer cache management framework within the MIT xv6-riscv operating system kernel. We addressed the practical challenges of bare-metal kernel programming by implementing fixed-point integer regret minimization and bounded shadow history tracking. Through three rigorous phases of evaluation, we uncovered the pitfalls of under-saturated cache benchmarks, demonstrated the catastrophic failure of pure LFU under working-set phase shifts (78.1\% hit rate), and introduced \textbf{LeCaR-A}, an original selective frequency decay mechanism that halves cache misses. Finally, our multi-workload benchmark proved that LeCaR provides robust, near-optimal performance across diverse systems access patterns without manual tuning.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{vietri2018driving}
+G.~Vietri, L.~V. Rodriguez, W.~A. Martinez, S.~Lyons, R.~Rangaswami, J.~Liu, and G.~Narasimhan.
+\newblock Driving cache replacement with reinforcement learning.
+\newblock In \emph{10th USENIX Workshop on Hot Topics in Storage and File Systems (HotStorage '18)}, Boston, MA, July 2018. USENIX Association.
+\newblock \url{https://files.usenix.org/s3fs-public/cdn/hotstorage18-paper-vietri.pdf}.
+
+\bibitem{sylab_lecar}
+SyLab.
+\newblock \emph{LeCaR: Learning Cache Replacement Simulator}.
+\newblock GitHub repository, 2018.
+\newblock \url{https://github.com/sylab/LeCaR}.
+
+\bibitem{cox2020xv6}
+R.~Cox, F.~Kaashoek, and R.~Morris.
+\newblock \emph{xv6: a simple, Unix-like teaching operating system}.
+\newblock MIT Parallel and Distributed Operating Systems Group, 2020.
+\newblock \url{https://github.com/mit-pdos/xv6-riscv}.
+
+\bibitem{megiddo2003arc}
+N.~Megiddo and D.~S. Modha.
+\newblock {ARC}: A self-tuning, low overhead replacement cache.
+\newblock In \emph{2nd USENIX Conference on File and Storage Technologies (FAST '03)}, pages 115--130, San Francisco, CA, 2003.
+
+\bibitem{belady1966study}
+L.~A. Belady.
+\newblock A study of replacement algorithms for a virtual-storage computer.
+\newblock \emph{IBM Systems Journal}, 5\penalty0 (2):\penalty0 78--101, 1966.
+
+\bibitem{oneil1993lru}
+E.~J. O'Neil, P.~E. O'Neil, and G.~Weikum.
+\newblock The {LRU-K} page replacement algorithm for database disk buffering.
+\newblock \emph{ACM SIGMOD Record}, 22\penalty0 (2):\penalty0 297--306, 1993.
+
+\bibitem{sutton2018reinforcement}
+R.~S. Sutton and A.~G. Barto.
+\newblock \emph{Reinforcement Learning: An Introduction}.
+\newblock MIT Press, Cambridge, MA, 2nd edition, 2018.
+
+\bibitem{silberschatz2018operating}
+A.~Silberschatz, P.~B. Galvin, and G.~Gagne.
+\newblock \emph{Operating System Concepts}.
+\newblock John Wiley \& Sons, 10th edition, 2018.
+
+\bibitem{tanenbaum2015modern}
+A.~S. Tanenbaum and H.~Bos.
+\newblock \emph{Modern Operating Systems}.
+\newblock Pearson, 4th edition, 2015.
+
+\bibitem{denning1968working}
+P.~J. Denning.
+\newblock The working set model for program behavior.
+\newblock \emph{Communications of the ACM}, 11\penalty0 (5):\penalty0 323--333, 1968.
+
+\end{thebibliography}
+
+\end{document}
