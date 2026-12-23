@@ -6,8 +6,6 @@
 [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 
 An implementation of the **LeCaR** (*Learning Cache Replacement*) online reinforcement learning engine and our novel **LeCaR-A** (*Selective Stale Block Decay*) algorithm inside the **xv6-riscv** operating system kernel.
-
-* **Repository:** [https://github.com/rengoku26r/xv6-riscv-lecar](https://github.com/rengoku26r/xv6-riscv-lecar)  
 * **Author:** Rajnish (`B24DS024`)
 
 ---
