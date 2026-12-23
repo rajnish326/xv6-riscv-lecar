@@ -6,15 +6,16 @@
 [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 
 An implementation of the **LeCaR** (*Learning Cache Replacement*) online reinforcement learning engine and our novel **LeCaR-A** (*Selective Stale Block Decay*) algorithm inside the **xv6-riscv** operating system kernel.
+
 * **Author:** Rajnish (`B24DS024`)
 
 ---
 
 ## 1. The Problem in xv6 Buffer Cache
 
-The standard MIT xv6-riscv operating system maintains a fixed pool of $N = 30$ in-memory block buffers (`kernel/bio.c`) managed strictly by **Least Recently Used (LRU)** eviction. 
+The standard MIT xv6-riscv operating system maintains a fixed pool of `NBUF = 30` in-memory block buffers (`kernel/bio.c`) managed strictly by **Least Recently Used (LRU)** eviction. 
 
-Operating systems buffer caches face two classic pathologies under static heuristics:
+Operating system buffer caches face two classic pathologies under static heuristics:
 1. **LRU Scan Pollution:** A sequential read of a large file (e.g., > 30 blocks) flushes hot metadata, directory blocks, and inodes out of memory, causing subsequent system calls to stall on disk I/O.
 2. **LFU Frequency Stagnation:** Pure Least Frequently Used (LFU) resists scan pollution, but when an application shifts its working set, obsolete blocks with high historical frequency hoard cache slots indefinitely, starving active data.
 
@@ -27,7 +28,7 @@ We integrated **LeCaR** (*Vietri et al., USENIX HotStorage '18*) directly into `
 * Maintains two policy experts: $E_{LRU}$ and $E_{LFU}$.
 * Uses dynamic weights ($W_{LRU} + W_{LFU} = 1000$) updated via exponential gradient descent.
 * Employs two bounded FIFO shadow history queues ($H_{LRU}$ and $H_{LFU}$) to detect suboptimal evictions (regret events) and penalize the underperforming policy on cache misses.
-* Operates strictly in **bare-metal C** using fixed-point integer math ($O(1)$ decisions, no floating-point operations).
+* Operates strictly in **bare-metal C** using fixed-point integer math ($O(1)$ decision overhead, no floating-point operations).
 
 ---
 
@@ -36,9 +37,9 @@ We integrated **LeCaR** (*Vietri et al., USENIX HotStorage '18*) directly into `
 Under working-set phase shifts, vanilla LFU suffers a severe collapse (hit rate drops to **78.1% with 1,252 misses**). 
 
 To solve this, we introduced **LeCaR-A (Adaptive Aging)**:
-* Every epoch of 48 cache misses, the kernel scans unpinned buffers and applies an exponential half-life bitshift decay ($\text{freq} \leftarrow \max(1, \text{freq} \gg 1)$) exclusively to blocks that have been inactive for $> 40$ ticks.
+* Every epoch of `48` cache misses, the kernel scans buffers and applies an exponential half-life bitshift decay ($\text{freq} \leftarrow \max(1, \text{freq} \gg 1)$) exclusively to blocks that have been inactive for `> 40` ticks.
 * Active blocks preserve their frequency, while abandoned blocks quickly lose priority.
-* **Result:** LeCaR and LeCaR-A cut cache misses by **50% (down to 627 misses)** during working-set phase shifts.
+* **Result:** LeCaR and LeCaR-A cut cache misses by **~50% (down to 627 / 642 misses)** during working-set phase shifts.
 
 ---
 
@@ -72,13 +73,12 @@ xv6-riscv-lecar/
 │
 ├── docs/
 │   ├── REPORT.md         # Detailed markdown report
-│   └── report.pdf        # Compiled publication-grade PDF report
+│   ├── REPORT.pdf        # Compiled publication-grade PDF report
+│   └── REPORT.tex        # LaTeX source for the final report
 │
 ├── Makefile              # Build configuration with user benchmarks included
 └── README.md             # This reproduction and project guide
 ```
-
-*(Note: The LaTeX source `report.tex` is preserved in `docs/` for compiling `report.pdf`.)*
 
 ---
 
@@ -93,10 +93,10 @@ cd xv6-riscv
 ```
 
 ### Step 2: Overlay This Repository
-Clone this repository and copy all files directly into the xv6 directory to overwrite the baseline files:
+Clone this repository and copy all files directly into the `xv6-riscv` directory to overwrite the baseline files:
 ```bash
-# Clone this repo into a separate folder or download zip
-git clone https://github.com/rajnish-b24ds024/xv6-riscv-lecar.git ../xv6-riscv-lecar
+# Clone this repo into a sibling folder
+git clone https://github.com/rajnish326/xv6-riscv-lecar.git ../xv6-riscv-lecar
 
 # Copy and overwrite files into xv6-riscv
 cp -r ../xv6-riscv-lecar/* .
@@ -133,15 +133,23 @@ To exit QEMU: press `Ctrl-A` then `X`.
 ### Fair Multi-Workload Suite (`cache_eval`, 6,471 Lookups across 42 Blocks on 30 Buffers)
 | Workload | Pure LRU | Pure LFU | Vanilla LeCaR | LeCaR-A (Novel) | Best Policy |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Zipfian (80/20 Skew)** | 98.7\% (34 misses) | **99.3\% (19 misses)** | 99.0\% (27 misses) | **99.2\% (22 misses)** | LFU / LeCaR-A |
-| **Build Pipeline** | 99.7\% (11 misses) | **99.8\% (7 misses)** | **99.8\% (7 misses)** | **99.8\% (7 misses)** | All frequency-aware |
-| **Phase Shift (with noise)**| **97.7\% (67 misses)** | 97.0\% (86 misses) | 97.5\% (73 misses) | 97.4\% (75 misses) | Pure LRU |
-| **Overall Combined** | **99.0\% (60 misses)** | **99.0\% (64 misses)** | 98.9\% (65 misses) | 98.9\% (67 misses) | Robust Parity ($\pm 0.1\%$) |
+| **Zipfian (80/20 Skew)** | 98.7% (34 misses) | **99.3% (19 misses)** | 99.0% (27 misses) | **99.2% (22 misses)** | LFU / LeCaR-A |
+| **Build Pipeline** | 99.7% (11 misses) | **99.8% (7 misses)** | **99.8% (7 misses)** | **99.8% (7 misses)** | All frequency-aware |
+| **Phase Shift (with noise)**| **97.7% (67 misses)** | 97.0% (86 misses) | 97.5% (73 misses) | 97.4% (75 misses) | Pure LRU |
+| **Overall Combined** | **99.0% (60 misses)** | **99.0% (64 misses)** | 98.9% (65 misses) | 98.9% (67 misses) | Robust Parity (±0.1%) |
 
 ### Working-Set Shift Stress Test (`cache_bench`)
 * **Pure LFU:** Collapses to **78.1%** hit rate (**1,252 misses**).
-* **Vanilla LeCaR:** Adapts autonomously to **89.0%** hit rate (**627 misses** $\rightarrow$ **50% miss reduction**).
+* **Vanilla LeCaR:** Adapts autonomously to **89.0%** hit rate (**627 misses** → **50% miss reduction**).
 * **LeCaR-A:** Eliminates stale block frequency hoarding, achieving **88.8%** hit rate (**642 misses**).
+
+### Evaluation Charts
+
+![Hit Rate Comparison](eval/plots/hit_rate_comparison.png)
+
+![Phase Shift Breakdown](eval/plots/phase_shift_breakdown.png)
+
+![LeCaR Weight Evolution](eval/plots/lecar_weight_evolution.png)
 
 ---
 
