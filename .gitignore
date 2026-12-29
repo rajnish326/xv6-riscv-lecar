@@ -1,0 +1,17 @@
+# Local reference & submission files (kept locally, excluded from GitHub)
+reference/
+submissions/
+*.zip
+hotstorage18-paper-vietri.pdf
+os_project.pdf
+
+# xv6-riscv build artifacts
+*.o
+*.d
+*.asm
+*.sym
+*.img
+kernel/kernel
+mkfs/mkfs
+user/usys.S
+user/_*
